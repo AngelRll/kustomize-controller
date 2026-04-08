@@ -848,36 +848,92 @@ func (r *KustomizationReconciler) apply(ctx context.Context,
 		}
 	}
 
-	// sort by kind, validate and apply all the others objects
+	// ============================================================================
+	// BATCH THROTTLE LOGIC (custom addition to Flux kustomize-controller)
+	//
+	// Purpose: Prevent cluster overload during large reconciliations.
+	// Without batching, Flux applies ALL resources (e.g. ~376 ZenGRC deployments)
+	// at once, causing a thundering herd of pod startups that saturates CPU.
+	//
+	// How it works:
+	// 1. Resources are split into batches of N (configured via annotation batchSize)
+	// 2. Each batch is applied via server-side apply
+	// 3. Before applying the next batch, we WAIT for the previous batch's changed
+	//    resources to be reconciled (i.e. their status shows ready/healthy)
+	// 4. If the wait times out, we continue anyway to avoid blocking forever
+	//
+	// Configuration (set as annotations on the Kustomization resource):
+	//   reconcile.fluxcd.io/applyStrategy: "batch"     - enables batching
+	//   reconcile.fluxcd.io/batchSize: "20"             - max resources per batch
+	//   reconcile.fluxcd.io/batchTimeoutSecs: "300"     - max wait time between batches
+	//
+	// Example: With 376 resources and batchSize=20:
+	//   Batch 1: apply resources 1-20, wait up to 300s for them to reconcile
+	//   Batch 2: apply resources 21-40, wait up to 300s
+	//   ... (19 batches total)
+	//   Batch 19: apply resources 361-376, done
+	// ============================================================================
+
+	// Sort resources by kind (e.g. Namespaces before Deployments) to respect dependencies
 	sort.Sort(ssa.SortableUnstructureds(resStage))
 	if len(resStage) > 0 {
+		// Split all resources into batches based on annotations.
+		// If applyStrategy != "batch" or batchSize is not set, returns a single batch
+		// containing all resources (i.e. original Flux behavior, no throttling).
 		batches := splitIntoBatches(resStage, obj.GetAnnotations())
+
+		// Track which resources changed in the previous batch.
+		// We only wait between batches if the previous batch actually made changes.
+		// This avoids unnecessary delays when resources are already up-to-date.
 		var prevBatchChangedSet *ssa.ChangeSet
 
 		for i, batch := range batches {
+			// --- WAIT LOGIC: pause between batches if previous batch had changes ---
 			if i > 0 && prevBatchChangedSet != nil && len(prevBatchChangedSet.Entries) > 0 {
+				// Previous batch changed some resources. Wait for them to be reconciled
+				// before applying the next batch. This gives the cluster time to process
+				// the changes (e.g. rolling updates, pod startups) before adding more load.
 				batchTimeout := getBatchTimeout(obj.GetAnnotations())
 				log.Info("waiting for previous batch resources to reconcile",
 					"batch", i+1, "totalBatches", len(batches),
 					"batchTimeout", batchTimeout.String(),
 					"waitingOn", prevBatchChangedSet.ToMap())
+
+				// WaitForSet polls Kubernetes every 5 seconds to check if the resources
+				// from the previous batch have been reconciled (status conditions show ready).
+				// NOTE: This checks the Kustomization/resource status, NOT individual pod readiness.
+				// For ZenGRC, these resources are child Kustomizations that manage deployments.
 				if err := manager.WaitForSet(prevBatchChangedSet.ToObjMetadataSet(), ssa.WaitOptions{
 					Interval: 5 * time.Second,
 					Timeout:  batchTimeout,
 				}); err != nil {
+					// Timeout reached but resources are not ready yet.
+					// We continue anyway to avoid blocking the entire reconciliation forever.
+					// This is a safety valve — if something is genuinely broken, it will
+					// eventually be caught by Flux's health check phase after all batches complete.
 					log.Info("batch wait timed out, moving on to next batch",
 						"batch", i+1, "totalBatches", len(batches),
 						"error", err.Error())
 				} else {
+					// All resources from previous batch are ready. Safe to proceed.
 					log.Info("previous batch resources are ready, proceeding",
 						"batch", i+1, "totalBatches", len(batches))
 				}
 			} else if i > 0 {
+				// Previous batch had NO changes (all resources were already up-to-date).
+				// Skip the wait entirely — no need to pause if nothing changed.
 				log.Info("previous batch had no changes, skipping wait",
 					"batch", i+1, "totalBatches", len(batches))
 			}
 
+			// --- APPLY LOGIC: apply this batch of resources to the cluster ---
+
+			// Reset the change tracker for this batch
 			prevBatchChangedSet = ssa.NewChangeSet()
+
+			// Apply all resources in this batch using server-side apply.
+			// This is the standard Flux apply — it compares desired state (from git)
+			// with actual state (in cluster) and patches any differences.
 			changeSet, err := manager.ApplyAll(ctx, batch, applyOpts)
 			if err != nil {
 				return false, nil, fmt.Errorf("%w\n%s", err, changeSetLog.String())
@@ -886,11 +942,16 @@ func (r *KustomizationReconciler) apply(ctx context.Context,
 			if changeSet != nil && len(changeSet.Entries) > 0 {
 				resultSet.Append(changeSet.Entries)
 
+				// Log what was applied in this batch
 				if r.GroupChangeLog {
 					log.Info("server-side apply completed", "batch", i+1, "totalBatches", len(batches), "output", changeSet.ToGroupedMap())
 				} else {
 					log.Info("server-side apply completed", "batch", i+1, "totalBatches", len(batches), "output", changeSet.ToMap(), "revision", revision)
 				}
+
+				// Track which resources actually changed (created/updated/configured).
+				// Only changed resources are passed to WaitForSet in the next iteration.
+				// Unchanged resources (action=unchanged) are excluded — no need to wait for them.
 				for _, change := range changeSet.Entries {
 					if HasChanged(change.Action) {
 						prevBatchChangedSet.Append([]ssa.ChangeSetEntry{change})
@@ -1205,25 +1266,66 @@ func (r *KustomizationReconciler) getPollerOptions(ctx context.Context,
 	return opts, nil
 }
 
+// ============================================================================
+// BATCH THROTTLE CONFIGURATION
+//
+// These annotations are set on the Kustomization resource (in kubernetes-addons
+// repo, e.g. clusters/production-1.zengrc.com/apps.yaml) to control how Flux
+// applies resources during reconciliation.
+//
+// Without batching (default Flux behavior):
+//   All ~376 ZenGRC deployments are applied simultaneously → ~376 rolling updates
+//   at once → cluster CPU saturation → asgi containers killed → 502 errors
+//
+// With batching:
+//   Resources are applied in groups of batchSize, with a wait between groups
+//   for the previous group to stabilize. This spreads the load over time.
+// ============================================================================
 const (
-	applyStrategyAnnotation      = "reconcile.fluxcd.io/applyStrategy"
-	batchSizeAnnotation          = "reconcile.fluxcd.io/batchSize"
-	batchTimeoutSecsAnnotation   = "reconcile.fluxcd.io/batchTimeoutSecs"
-	defaultBatchTimeoutSecs      = 60
+	// applyStrategyAnnotation enables batch mode when set to "batch".
+	// Any other value (or missing) = default Flux behavior (apply all at once).
+	applyStrategyAnnotation = "reconcile.fluxcd.io/applyStrategy"
+
+	// batchSizeAnnotation controls how many resources are applied per batch.
+	// Example: "20" means apply 20 resources, wait, then apply the next 20.
+	// With ~376 ZenGRC deployments and batchSize=20: 19 batches.
+	batchSizeAnnotation = "reconcile.fluxcd.io/batchSize"
+
+	// batchTimeoutSecsAnnotation is the maximum time (in seconds) to wait for
+	// the previous batch's resources to become ready before moving on.
+	// If the timeout is reached, the controller proceeds anyway (does NOT block forever).
+	// Production clusters use 300s (5 min). Working-1 uses 60s (1 min).
+	batchTimeoutSecsAnnotation = "reconcile.fluxcd.io/batchTimeoutSecs"
+
+	// defaultBatchTimeoutSecs is used when batchTimeoutSecsAnnotation is not set or invalid.
+	defaultBatchTimeoutSecs = 60
 )
 
-// splitIntoBatches splits objects into batches based on the Kustomization annotations.
-// If applyStrategy is not "batch" or batchSize is not set, all objects are returned as a single batch.
+// splitIntoBatches divides the list of resources into chunks of batchSize.
+//
+// If batching is not enabled (applyStrategy != "batch" or batchSize not set),
+// returns all resources as a single batch — preserving default Flux behavior.
+//
+// Example with 376 resources and batchSize=20:
+//
+//	batches[0]  = resources[0:20]    (20 items)
+//	batches[1]  = resources[20:40]   (20 items)
+//	...
+//	batches[18] = resources[360:376] (16 items)
 func splitIntoBatches(objects []*unstructured.Unstructured, annotations map[string]string) [][]*unstructured.Unstructured {
+	// If batching is not enabled, return everything as one batch (original behavior)
 	if annotations[applyStrategyAnnotation] != "batch" {
 		return [][]*unstructured.Unstructured{objects}
 	}
 
+	// Parse batch size from annotation
 	batchSize, err := strconv.Atoi(annotations[batchSizeAnnotation])
 	if err != nil || batchSize <= 0 {
+		// Invalid or missing batch size — fall back to single batch
 		return [][]*unstructured.Unstructured{objects}
 	}
 
+	// Split into chunks of batchSize
 	var batches [][]*unstructured.Unstructured
 	for i := 0; i < len(objects); i += batchSize {
 		end := i + batchSize
@@ -1235,8 +1337,14 @@ func splitIntoBatches(objects []*unstructured.Unstructured, annotations map[stri
 	return batches
 }
 
-// getBatchTimeout returns the timeout duration between batches from the Kustomization annotations.
-// Defaults to 60 seconds if not set or invalid.
+// getBatchTimeout returns how long to wait for the previous batch to reconcile
+// before proceeding to the next batch.
+//
+// This is NOT a sleep — the controller actively polls (every 5s) to check if
+// the resources are ready. If they become ready before the timeout, it proceeds
+// immediately. The timeout is only the maximum wait time.
+//
+// Returns the configured timeout from annotations, or 60s if not set.
 func getBatchTimeout(annotations map[string]string) time.Duration {
 	if v, ok := annotations[batchTimeoutSecsAnnotation]; ok {
 		secs, err := strconv.Atoi(v)
